@@ -541,6 +541,7 @@ KNOB_ITERS = 6
 LL_KNOB_COVERAGE = (
     "atoms=4",
     "one_tile=1",
+    "one_tile=1;stagger=8;rs_stream=1",
     "atoms=4;one_tile=1",
     "atoms=4;one_tile=1;stagger=8",
     "atoms=4;one_tile=1;rs_stream=1",
@@ -1343,7 +1344,7 @@ def _one_tile_guard_rank(rank: int, tp: int, init_method: str) -> list[str]:
             **knobs,
         )
 
-    one = MeshKnobs.parse("atoms=4;one_tile=1")
+    one = MeshKnobs.parse("one_tile=1")
     cases = {
         "one_tile on the last rung": (rung(0, knobs=one),),
         "one_tile up to 64 MiB": (rung(0, knobs=one), rung(64 * 1024 * 1024)),
