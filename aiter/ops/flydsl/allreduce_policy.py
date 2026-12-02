@@ -1107,11 +1107,13 @@ _STRIPE_FULL = MeshKnobs(stripe="full")
 #   xGMI, gfx950 (Lamport handshake: no publish to batch)
 #
 #     TP2  ST=8 with stripe=full to 12 MiB, then ST=1.
-#     TP4  ST=1 with stripe=full, except an ST=8 band from 4.5 to 10 MiB;
-#          default knobs from 32 MiB.
+#     TP4  ST=1 with stripe=full; below 10 MiB atoms=4, one_tile, rs_stream,
+#          a push stagger (8, then 24 from 4.5 MiB), lds_bufs=2 and
+#          fanout=peer at blocks 256/512; default knobs from 32 MiB.
 #     TP8  ST=1 to 4 MiB, then ST=2 with fanout=peer and prio=1.
 #
-#     Block 128 at the small end of each ladder, block 256 at the large end.
+#     Block 128 at the small end of each ladder, block 256 at the large end
+#     (TP4 below 10 MiB: 256 and 512 at atoms=4, the same tiles).
 #
 #   PCIe, gfx950 (Lamport handshake)
 #
@@ -1164,17 +1166,23 @@ MESH_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
             min_bytes=0,
             super_tile=1,
             grid_cap=1024,
-            block=128,
+            block=256,
             handshake="lamport",
-            knobs=_STRIPE_FULL,
+            knobs=MeshKnobs(
+                stripe="full", atoms=4, one_tile=1, rs_stream=1, stagger=8,
+                lds_bufs=2, fanout="peer",
+            ),
         ),
         TwoShotRung(
             min_bytes=4 * MiB + 512 * KiB,
-            super_tile=8,
-            grid_cap=768,
-            block=256,
+            super_tile=1,
+            grid_cap=512,
+            block=512,
             handshake="lamport",
-            knobs=_STRIPE_FULL,
+            knobs=MeshKnobs(
+                stripe="full", atoms=4, one_tile=1, rs_stream=1, stagger=24,
+                lds_bufs=2, fanout="peer",
+            ),
         ),
         TwoShotRung(
             min_bytes=10 * MiB,
