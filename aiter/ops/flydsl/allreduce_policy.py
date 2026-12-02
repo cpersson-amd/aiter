@@ -1169,8 +1169,13 @@ MESH_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
             block=256,
             handshake="lamport",
             knobs=MeshKnobs(
-                stripe="full", atoms=4, one_tile=1, rs_stream=1, stagger=8,
-                lds_bufs=2, fanout="peer",
+                stripe="full",
+                atoms=4,
+                one_tile=1,
+                rs_stream=1,
+                stagger=8,
+                lds_bufs=2,
+                fanout="peer",
             ),
         ),
         TwoShotRung(
@@ -1180,8 +1185,13 @@ MESH_ST_LADDER: dict[tuple[str, str, int], tuple[TwoShotRung, ...]] = {
             block=512,
             handshake="lamport",
             knobs=MeshKnobs(
-                stripe="full", atoms=4, one_tile=1, rs_stream=1, stagger=24,
-                lds_bufs=2, fanout="peer",
+                stripe="full",
+                atoms=4,
+                one_tile=1,
+                rs_stream=1,
+                stagger=24,
+                lds_bufs=2,
+                fanout="peer",
             ),
         ),
         TwoShotRung(
