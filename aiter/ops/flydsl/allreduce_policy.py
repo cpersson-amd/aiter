@@ -217,6 +217,40 @@ INBOX_MEMORY_MODES = ("auto", "uncached", "finegrained")
 #   lds_bufs     2: the reduce-scatter and all-gather packs stage in separate
 #                LDS buffers, which drops one workgroup join per pack.
 #   prio         ``s_setprio`` level raised around the fanout and the poll.
+#   atoms        16 B atoms a thread carries per tile (8: the kernel as it was).
+#                4 halves a wave's serial work (load, pack, reduce, decode) and
+#                the tile, so a payload spreads over twice the waves. Unlike the
+#                other knobs it moves the reduce-scatter ownership boundaries
+#                (``block * atoms / world_size * 16 B`` per rank): it is
+#                bit-identical to the default only together with twice the
+#                block (``block=256, atoms=4`` reduces as ``block=128`` does).
+#   one_tile     1: a straight-line build for payloads whose tiles all fit the
+#                grid, one tile per workgroup. Without the tile loop there is
+#                no zero-trip branch for the compiler to sink loads behind: the
+#                kernel arguments load in one batch and the tile's input loads
+#                are issued first, ahead of the colour load and the setup.
+#                Bit-identical. The host checks that every payload of such a
+#                rung has at most ``grid`` tiles (``FlyQuickAllReduce``), so a
+#                ladder must end in rungs without it. Needs super_tile=1 and
+#                prefetch=0.
+#   stagger      Spread the reduce-scatter pushes of a launch over
+#                ``8 * stagger`` ``s_sleep 1`` (about 0.19 us a unit) in block
+#                order: workgroup ``b`` of ``n`` sleeps ``b / n`` of that
+#                before its push (0: none). With the pushes issued at about the
+#                rate the links carry them, a block's packets do not queue
+#                behind the whole launch's, so an early block's reduce-scatter
+#                completes early and its all-gather overlaps the later blocks'
+#                reduce-scatter. It pays while the spread is of the order of a
+#                lap's wire time (160-384 rows of 5120 at TP4); a backlog is
+#                served in no particular order, so it does little for payloads
+#                whose lap is much longer. Bit-identical: it only delays a
+#                push. Needs one_tile=1.
+#   rs_stream    1: the reduce-scatter goes out one destination at a time, each
+#                packet as soon as it is packed, instead of all destinations
+#                after the whole pack. The order of the destinations rotates
+#                with the block index, so at every step each link gets a third
+#                of the blocks' packets (TP4) and carries them while the waves
+#                pack the next ones. Bit-identical. Needs one_tile=1.
 MESH_KNOB_VALUES = {
     "stripe": ("cap8", "full"),
     "fanout": ("policy", "sector", "peer"),
@@ -225,6 +259,10 @@ MESH_KNOB_VALUES = {
     "prefetch": (0, 1),
     "lds_bufs": (1, 2),
     "prio": (0, 1, 2),
+    "atoms": (8, 4),
+    "one_tile": (0, 1),
+    "stagger": tuple(range(65)),
+    "rs_stream": (0, 1),
 }
 # Short key and value spellings of ``MeshKnobs.tag``.
 _KNOB_TAG_KEY = {
@@ -235,6 +273,10 @@ _KNOB_TAG_KEY = {
     "prefetch": "pre",
     "lds_bufs": "lds",
     "prio": "prio",
+    "atoms": "atoms",
+    "one_tile": "one",
+    "stagger": "stg",
+    "rs_stream": "rss",
 }
 _KNOB_TAG_VALUE = {"per_source": "src"}
 
@@ -255,6 +297,10 @@ class MeshKnobs:
     prefetch: int = 0
     lds_bufs: int = 1
     prio: int = 0
+    atoms: int = 8
+    one_tile: int = 0
+    stagger: int = 0
+    rs_stream: int = 0
 
     def __post_init__(self) -> None:
         for f in dataclasses.fields(self):
@@ -334,6 +380,15 @@ class MeshKnobs:
         if self.prefetch and super_tile != 1:
             raise ValueError(
                 f"{where}: prefetch=1 needs super_tile=1, got {super_tile}"
+            )
+        if self.stagger and not self.one_tile:
+            raise ValueError(f"{where}: stagger needs one_tile=1")
+        if self.rs_stream and not self.one_tile:
+            raise ValueError(f"{where}: rs_stream=1 needs one_tile=1")
+        if self.one_tile and (super_tile != 1 or self.prefetch):
+            raise ValueError(
+                f"{where}: one_tile=1 needs super_tile=1 and prefetch=0, got "
+                f"super_tile={super_tile}, prefetch={self.prefetch}"
             )
 
 
