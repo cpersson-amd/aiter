@@ -1497,11 +1497,16 @@ def test_mesh_knobs_default_tag_and_string_are_empty():
         "prefetch=1",
         "lds_bufs=2",
         "prio=1",
+        "atoms=4",
+        "one_tile=1",
+        "one_tile=1;stagger=8",
+        "one_tile=1;rs_stream=1",
         "stripe=full;prefetch=1",
         (
             "stripe=full;fanout=peer;poll_sleep=1;recv_order=per_source;"
             "prefetch=1;lds_bufs=2;prio=2"
         ),
+        "stripe=full;fanout=peer;lds_bufs=2;atoms=4;one_tile=1;stagger=24;rs_stream=1",
     ],
 )
 def test_mesh_knobs_parse_round_trip(text):
@@ -1528,6 +1533,10 @@ def test_mesh_knobs_tag_example_and_uniqueness():
         "lds_bufs=2",
         "prio=1",
         "prio=2",
+        "atoms=4",
+        "one_tile=1",
+        "stagger=8",
+        "rs_stream=1",
     ]
     tags = [P.MeshKnobs.parse(t).tag() for t in singles]
     assert len(set(tags)) == len(tags)
@@ -1545,6 +1554,10 @@ def test_mesh_knobs_tag_example_and_uniqueness():
         "prefetch=2",
         "lds_bufs=3",
         "prio=-1",
+        "atoms=2",
+        "one_tile=2",
+        "stagger=65",
+        "rs_stream=2",
         "stripe",
         "stripe=full;stripe=cap8",
     ],
@@ -1580,6 +1593,24 @@ def test_two_shot_rung_knob_combinations():
     rung = P.TwoShotRung(**base, super_tile=1, handshake="lamport", knobs=on)
     with pytest.raises(ValueError, match="lamport"):
         dataclasses.replace(rung, handshake="flag")
+
+
+def test_two_shot_rung_low_latency_knob_combinations():
+    base = {"min_bytes": 0, "grid_cap": 64, "block": 256, "handshake": "lamport"}
+    one = P.MeshKnobs.parse("atoms=4;one_tile=1;stagger=8;rs_stream=1")
+    P.TwoShotRung(**base, super_tile=1, knobs=one)
+    # atoms alone runs on any super-tile.
+    P.TwoShotRung(**base, super_tile=8, knobs=P.MeshKnobs.parse("atoms=4"))
+    # one_tile is ST=1 without prefetch; stagger and rs_stream need one_tile.
+    with pytest.raises(ValueError, match="one_tile=1 needs super_tile=1"):
+        P.TwoShotRung(**base, super_tile=8, knobs=one)
+    with pytest.raises(ValueError, match="one_tile=1 needs super_tile=1"):
+        P.TwoShotRung(
+            **base, super_tile=1, knobs=P.MeshKnobs.parse("one_tile=1;prefetch=1")
+        )
+    for text in ("stagger=8", "rs_stream=1"):
+        with pytest.raises(ValueError, match="needs one_tile=1"):
+            P.TwoShotRung(**base, super_tile=1, knobs=P.MeshKnobs.parse(text))
 
 
 def test_lamport_super_tiles_2_and_4_flag_does_not():

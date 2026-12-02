@@ -26,6 +26,9 @@ sweep ends in a markdown table:
   only). Each must give the default-knob build's output bit for bit, the same on
   every rank, over back-to-back calls with fresh inputs. A cold JIT cache takes
   minutes; raise ``FLYDSL_QR_TIMEOUT`` if a spawn times out compiling.
+* ``test_quick_allreduce_low_latency_knobs`` -- the same for ``atoms``,
+  ``one_tile``, ``stagger`` and ``rs_stream`` (``LL_KNOB_COVERAGE``), on a
+  rung at block 256 and 512 against the default at the block that tiles alike.
 * ``test_quick_allreduce_edge_inputs`` -- payloads that land on the group
   scale's edge cases, sums above E4M3's old ceiling of 480 on every rank, and
   degenerate groups that must stay finite, and ``-Inf``/``+Inf``/NaN inputs,
@@ -147,6 +150,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import functools
 import itertools
 import json
 import math
@@ -528,6 +532,28 @@ KNOB_GRID_CAP = 8
 KNOB_SUPER_TILE = 4
 KNOB_SHAPES = ((300, HIDDEN), (77, HIDDEN), (1, HIDDEN))
 KNOB_ITERS = 6
+
+# The low-latency knobs, singly and together. They need their own geometry:
+# ``atoms=4`` tiles like the default at twice the block (so the default build
+# runs at half the block), and a ``one_tile`` rung must hold each payload it
+# runs in one launch's grid, so its ladder ends in a rung without it
+# (``_ll_ladders``). ``atoms=4`` splits a tile over at most 4 ranks.
+LL_KNOB_COVERAGE = (
+    "atoms=4",
+    "one_tile=1",
+    "atoms=4;one_tile=1",
+    "atoms=4;one_tile=1;stagger=8",
+    "atoms=4;one_tile=1;rs_stream=1",
+    "stripe=full;fanout=peer;lds_bufs=2;atoms=4;one_tile=1;stagger=24;rs_stream=1",
+)
+LL_HIDDEN = 5120
+# Per block of the low-latency rung: where the rung ends, and payloads below
+# that in tokens of LL_HIDDEN (near the top, a partial last tile, one token).
+LL_RUNGS = {
+    256: (2 * 1024 * 1024, ((160, LL_HIDDEN), (77, LL_HIDDEN), (1, LL_HIDDEN))),
+    512: (8 * 1024 * 1024, ((640, LL_HIDDEN), (301, LL_HIDDEN), (1, LL_HIDDEN))),
+}
+LL_GRID_CAP = 1024
 
 # Seconds to wait for each rank of a spawn. The kernels spin on flags written
 # by peers, so a protocol bug or a dead rank hangs the rest.
@@ -1043,6 +1069,38 @@ def _test_ladder(
     )
 
 
+def _ll_ladders(block: int, knobs: MeshKnobs) -> tuple[tuple, tuple]:
+    """The (default, knobs) ladders of a low-latency knob case: a rung with
+    *knobs* at *block* up to ``LL_RUNGS[block]``'s end, against the default
+    knobs at the block that tiles alike, each followed by the same plain rung."""
+    top, _ = LL_RUNGS[block]
+
+    def ladder(kn: MeshKnobs, b: int) -> tuple:
+        return (
+            TwoShotRung(
+                min_bytes=0,
+                super_tile=1,
+                grid_cap=LL_GRID_CAP,
+                block=b,
+                handshake="lamport",
+                knobs=kn,
+            ),
+            TwoShotRung(
+                min_bytes=top,
+                super_tile=1,
+                grid_cap=LL_GRID_CAP,
+                block=block,
+                handshake="lamport",
+            ),
+        )
+
+    default = MeshKnobs()
+    return (
+        ladder(default, block * knobs.atoms // default.atoms),
+        ladder(knobs, block),
+    )
+
+
 def _engine(rank: int, tp: int, gloo, device, engine_kw: dict):
     """A ``FlyQuickAllReduce`` with every binary compiled.
 
@@ -1265,18 +1323,75 @@ def _run_rank(
     return rows
 
 
+def _one_tile_guard_rank(rank: int, tp: int, init_method: str) -> list[str]:
+    """One rank of the ``one_tile`` host guard: a ladder whose ``one_tile``
+    rung can be handed more tiles than its grid holds must fail to build."""
+    from aiter.ops.flydsl import FlyQuickAllReduce
+
+    device = torch.device(f"cuda:{rank}")
+    torch.cuda.set_device(device)
+    tp_group = _init_dist(rank, tp, init_method, hip=False)
+    gloo = tp_group.cpu_group
+
+    def rung(min_bytes: int, **knobs) -> TwoShotRung:
+        return TwoShotRung(
+            min_bytes=min_bytes,
+            super_tile=1,
+            grid_cap=LL_GRID_CAP,
+            block=256,
+            handshake="lamport",
+            **knobs,
+        )
+
+    one = MeshKnobs.parse("atoms=4;one_tile=1")
+    cases = {
+        "one_tile on the last rung": (rung(0, knobs=one),),
+        "one_tile up to 64 MiB": (rung(0, knobs=one), rung(64 * 1024 * 1024)),
+    }
+    fails = []
+    try:
+        for name, ladder in cases.items():
+            try:
+                fly = FlyQuickAllReduce(
+                    group=gloo,
+                    device=device,
+                    rank=rank,
+                    world_size=tp,
+                    algorithm="mesh",
+                    handshake="lamport",
+                    ladder=ladder,
+                    min_bytes=0,
+                )
+            except ValueError as e:
+                if "one_tile" not in str(e):
+                    fails.append(
+                        f"rank {rank} {name}: rejected for another reason: {e}"
+                    )
+            else:
+                fly.close()
+                fails.append(f"rank {rank} {name}: built")
+    finally:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+    return fails
+
+
 def _knob_rank(
     rank: int,
     tp: int,
     init_method: str,
     super_tile: int,
     tunings: tuple[str, ...],
+    shapes: tuple[tuple[int, int], ...] = KNOB_SHAPES,
+    ladders=None,
 ) -> list[dict]:
     """One rank of a knob spawn: for each of *tunings*, a Lamport mesh engine
     with those knobs next to the default-knob engine, on the same inputs.
+    *ladders*, if given, maps a ``MeshKnobs`` to the (default, knobs) engines'
+    ladders, in place of one pinned geometry for both.
 
     Per tuning, ``KNOB_ITERS`` back-to-back calls of each engine on every
-    ``KNOB_SHAPES`` shape, a fresh input per call and no barrier between them,
+    shape of *shapes*, a fresh input per call and no barrier between them,
     with rank 0 dragged now and then so the others run ahead into the next call
     (a stale or overwritten inbox slot is the wrong answer; a lost wake-up is a
     hang, which the spawn's timeout reports). Returned per tuning: how many
@@ -1301,24 +1416,26 @@ def _knob_rank(
                 if knobs.is_default():
                     continue
             engines = {}
+            pinned = {
+                "super_tile": super_tile,
+                "grid_cap": KNOB_GRID_CAP,
+                "block": KNOB_BLOCK,
+            }
+            ladder = dict(zip(("default", "knobs"), ladders(knobs))) if ladders else {}
             for name, kn in (("default", MeshKnobs()), ("knobs", knobs)):
+                geometry = (
+                    {"ladder": ladder[name]} if ladders else {**pinned, "tuning": kn}
+                )
                 engines[name] = _engine(
                     rank,
                     tp,
                     gloo,
                     device,
-                    {
-                        "algorithm": "mesh",
-                        "handshake": "lamport",
-                        "super_tile": super_tile,
-                        "grid_cap": KNOB_GRID_CAP,
-                        "block": KNOB_BLOCK,
-                        "tuning": kn,
-                    },
+                    {"algorithm": "mesh", "handshake": "lamport", **geometry},
                 )
             outs = {name: [] for name in engines}
             refs = []
-            for shape_i, (tokens, hidden) in enumerate(KNOB_SHAPES):
+            for shape_i, (tokens, hidden) in enumerate(shapes):
                 for it in range(KNOB_ITERS):
                     seq = shape_i * KNOB_ITERS + it
                     if rank == 0 and it % 3 == 0:
@@ -1350,9 +1467,7 @@ def _knob_rank(
                     "differing_from_default": differing,
                     "lanes_differing": lanes,
                     "sqnr_db": sqnr,
-                    "symbol": engines["knobs"].variant(
-                        KNOB_SHAPES[0][0] * KNOB_SHAPES[0][1] * 2
-                    ),
+                    "symbol": engines["knobs"].variant(shapes[0][0] * shapes[0][1] * 2),
                 }
             )
             del outs, refs
@@ -2514,6 +2629,43 @@ def test_quick_allreduce_knobs(tp, super_tile):
         super_tile=super_tile,
         tunings=KNOB_COVERAGE,
     )
+    return _check_knob_rows(f"tp={tp} mesh lamport knobs st={super_tile}", ranks)
+
+
+@benchmark()
+def test_quick_allreduce_low_latency_knobs(tp, block):
+    """The low-latency knobs (``LL_KNOB_COVERAGE``) on a rung at *block*, against
+    the default knobs at the block that tiles alike: bit for bit, the same on
+    every rank, over back-to-back calls with a rank dragged, on payloads up to
+    the rung's end (``LL_RUNGS``). At TP8 only the cases with 8 atoms run.
+    """
+    tunings = tuple(t for t in LL_KNOB_COVERAGE if MeshKnobs.parse(t).atoms % tp == 0)
+    _, shapes = LL_RUNGS[block]
+    ranks = _spawn(
+        _knob_rank,
+        tp,
+        super_tile=1,
+        tunings=tunings,
+        shapes=shapes,
+        ladders=functools.partial(_ll_ladders, block),
+    )
+    return _check_knob_rows(
+        f"tp={tp} mesh lamport low-latency knobs block={block}", ranks
+    )
+
+
+@benchmark()
+def test_quick_allreduce_one_tile_guard(tp):
+    """A ladder whose ``one_tile`` rung could get more tiles than its grid (the
+    last rung, or one reaching 64 MiB) is rejected at construction on every rank."""
+    fails = [f for rank_fails in _spawn(_one_tile_guard_rank, tp) for f in rank_fails]
+    _check(f"tp={tp} one_tile guard", fails)
+    return {"gfx": ARCH, "rejected": not fails}
+
+
+def _check_knob_rows(label: str, ranks: list) -> dict:
+    """Fail *label* on any knob row of *ranks* that differs from the default
+    build, differs between ranks or falls under ``SQNR_MIN_DB``."""
     fails = []
     for rank, rank_rows in enumerate(ranks):
         for row in rank_rows:
@@ -2529,7 +2681,7 @@ def test_quick_allreduce_knobs(tp, super_tile):
                 )
             if row["sqnr_db"] < SQNR_MIN_DB:
                 fails.append(f"{where}: SQNR {row['sqnr_db']:.2f} dB < {SQNR_MIN_DB}")
-    _check(f"tp={tp} mesh lamport knobs st={super_tile}", fails)
+    _check(label, fails)
     return {
         "gfx": ARCH,
         "tunings": len(ranks[0]),
@@ -4893,6 +5045,21 @@ def _verify(args, tps, algos, dts, link) -> None:
     _summarize(
         "flydsl quick allreduce lamport mesh knobs (bit-identical to default)",
         [test_quick_allreduce_knobs(tp, st) for tp, st in knob_cases],
+    )
+    _summarize(
+        "flydsl quick allreduce lamport mesh low-latency knobs (bit-identical)",
+        [
+            test_quick_allreduce_low_latency_knobs(tp, block)
+            for tp in sorted({tp for tp, _ in knob_cases})
+            for block in LL_RUNGS
+        ],
+    )
+    _summarize(
+        "flydsl quick allreduce one_tile host guard",
+        [
+            test_quick_allreduce_one_tile_guard(tp)
+            for tp in sorted({tp for tp, _ in knob_cases})
+        ],
     )
     _summarize(
         "flydsl quick allreduce hier local schedules",
