@@ -21,8 +21,8 @@ sets the tile (``block * ATOMS * 16 B``), hence how many blocks a payload gets
 and how many flags it costs.
 
 The Lamport build also takes ``knobs`` (``MeshKnobs``): default-off levers on
-the fanout stripe, the poll, the receive order, a next-tile prefetch, the LDS
-staging and the wave priority. The defaults are the kernel as it was, and every
+the fanout stripe, the poll, the receive order, the LDS staging and the wave
+priority. The defaults are the kernel as it was, and every
 other value is bit-identical to it; each lever's argument is at its code.
 
 A rank never round-trips through its own inbox: its reduce-scatter share is
@@ -58,6 +58,7 @@ from .quick_allreduce_codec import (
     _i32,
     _scale_from_word,
     _splat_f16x2,
+    add_f16,
     codecs_for_block,
     lamport_safe_plane_words,
     scale_slot_of,
@@ -100,9 +101,11 @@ from .transport import (
     _release_inbox,
     _store_flag_peer,
     _store_v4i32_peer,
-    fanout_quad,
+    fanout_striped,
     fanout_stripes,
+    lds_write_packet,
     make_pack_storage,
+    push_base,
 )
 
 # 1 keeps the undivided INT4 result; larger divisors are opt-in.
@@ -221,10 +224,6 @@ def make_quick_allreduce_mesh_kernel(
     lamport = check_handshake(handshake)
     knobs = MeshKnobs.parse(knobs)
     knobs.check(handshake=handshake, super_tile=super_tile, where="knobs")
-    if knobs.prefetch and fusion != "none":
-        # The fused epilogue's ``prefetch`` result would have to ride the loop
-        # carry too; only the plain build is wired for it.
-        raise ValueError("prefetch=1 needs the plain epilogue (fusion='none')")
     if low_latency and (fusion == "none" or super_tile != 1):
         raise ValueError("low_latency needs a fused build with super_tile=1")
     if world_size not in SUPPORTED_WORLDS:
@@ -411,9 +410,6 @@ def make_quick_allreduce_mesh_kernel(
         pack_layout = fx.make_layout(
             (lds_bufs * pack_rows, c.rank_tile_i32), (c.rank_tile_i32, 1)
         )
-        # 64 B NT sectors of one rank-tile: (sector, lane-in-quad) -> i32
-        # start of the dwordx4. Isolated NT store stays explicit.
-        nt_own_layout = fx.make_layout((c.n_sectors, QUAD_LANES), (16, 4))
         # Four group-16 scale bytes share the i32 slot eight threads already own.
         scale_slot, pair_in_slot = scale_slot_of(tid, block)
         # The first mode is the lap on the flag handshake, the buffer on the
@@ -437,12 +433,7 @@ def make_quick_allreduce_mesh_kernel(
         inbox = _buffer_ptr(self_inbox, T.i32, 4)
 
         def _push_base(j):
-            """Inbox base of destination *j*, a lane-varying ``push_peers`` index."""
-
-            base = peers[push_peers[0]]
-            for i in range_constexpr(1, n_push):
-                base = (j == fx.Int32(i)).select(peers[push_peers[i]], base)
-            return base
+            return push_base(peers, push_peers, j)
 
         # Everything that touches HBM goes through the epilogue: the plain one
         # moves whole tiles through ``_payload_io``, a fused one reaches the
@@ -533,13 +524,6 @@ def make_quick_allreduce_mesh_kernel(
             """This rank's reduce-scatter share, out of a whole tile's atoms."""
             return atoms[self_rank * rank_atoms : (self_rank + 1) * rank_atoms]
 
-        def _add_f16(a, b):
-            """Packed fp16 ``a + b`` of two atoms -- the codec's own FP16 add."""
-            return fx.Vector.from_elements(
-                [_i32(_f16x2(a[i]) + _f16x2(b[i])) for i in range_constexpr(4)],
-                fx.Int32,
-            )
-
         def _row_in(buf_row0, row):
             """*row* of the pack staging, in the buffer at row *buf_row0*;
             ``None`` is the first (and, at ``lds_bufs=1``, only) buffer."""
@@ -547,15 +531,8 @@ def make_quick_allreduce_mesh_kernel(
                 return row
             return row + buf_row0
 
-        def _lds_write_packet(slot, words, scale, is_leader):
-            for (off, pred), word in zip(c.plane_slots(tid), words):
-                if pred:
-                    fx.memref_store(word, pack, (slot, off))
-            if const_expr(c.has_scale):  # noqa: SIM102
-                if is_leader:
-                    fx.memref_store(
-                        scale, pack, (slot, fx.Int32(c.scale_i32_off) + scale_slot)
-                    )
+        def _lds_write_packet(row, words, scale, is_leader):
+            lds_write_packet(pack, c, row, words, scale, is_leader, tid, scale_slot)
 
         def _pack_reduce_scatter(atoms, row0=None):
             """Quantize each destination's slice of this tile into LDS.
@@ -615,49 +592,32 @@ def make_quick_allreduce_mesh_kernel(
             return own
 
         def _fanout_nt(phase, inbox_src, sub, row0=None):
-            """NT-store one rank-tile from LDS to every destination's inbox.
+            """NT-store one rank-tile from LDS to every destination's inbox
+            (``fanout_striped``), from the pack buffer at row *row0*."""
 
-            Lockstep stripes of up to 8 sectors cover the rank-tile: at the
-            default block INT4 is 8+8+2 (16 nibble sectors then the 2-sector
-            scale tail), fp16 is eight full stripes. ``sector_base`` is the first
-            sector of each stripe.
+            def _lds_ptr(j, k, vec_idx):
+                row = j
+                if const_expr(rank_atoms != 1):
+                    row = j * fx.Int32(rank_atoms) + fx.Int32(k)
+                return smem_ptr + _pack_off(_row_in(row0, row), vec_idx)
 
-            One quad per (destination, sector) of a stripe; leftover quads sit
-            idle. Which axis runs fastest across consecutive quads is a fabric
-            question.
-                - "sector": consecutive quads target consecutive peers of
-                  one sector, so a single store instruction hits every GPU
-                  -- ideal on xGMI, whose native packet is exactly the 64 B
-                  a quad writes.
-                - "peer": consecutive quads walk the sectors of one peer,
-                  giving each destination a ``64 * width`` B contiguous run
-                  -- ideal on PCIe.
-            """
-            for k in range_constexpr(rank_atoms):
-                for sector_base, width in stripes:
-                    n_quads, j, sector_in_stripe = fanout_quad(
-                        quad_id, n_push, width, sector_fastest
-                    )
-                    sector = fx.Int32(sector_base) + sector_in_stripe
-                    if quad_id < n_quads:
-                        vec_idx = fx.get_scalar(
-                            fx.crd2idx((sector, lane_in_quad), nt_own_layout)
-                        )
-                        pack_row = j
-                        wire_idx = vec_idx
-                        if const_expr(rank_atoms != 1):
-                            pack_row = j * fx.Int32(rank_atoms) + fx.Int32(k)
-                            wire_idx = vec_idx + fx.Int32(k * c.rank_tile_i32)
-                        pack_row = _row_in(row0, pack_row)
-                        # 4xi32 NT vector cannot go through the i32 pack view.
-                        v4 = fx.ptr_load(
-                            smem_ptr + _pack_off(pack_row, vec_idx),
-                            result_type=fx.Vector.make_type(4, fx.Int32),
-                        )
-                        byte_off = _i32_to_bytes(
-                            _sub_tile_i32(phase, inbox_src, sub) + wire_idx
-                        )
-                        _store_v4i32_peer(_push_base(j) + byte_off, v4, payload_policy)
+            def _wire_i32(k, vec_idx):
+                if const_expr(rank_atoms != 1):
+                    vec_idx = vec_idx + fx.Int32(k * c.rank_tile_i32)
+                return _sub_tile_i32(phase, inbox_src, sub) + vec_idx
+
+            fanout_striped(
+                stripes,
+                rank_atoms,
+                push_peers,
+                peers,
+                sector_fastest,
+                quad_id,
+                lane_in_quad,
+                _lds_ptr,
+                _wire_i32,
+                payload_policy,
+            )
 
         def _fanout_dest(phase, inbox_src, sub, j):
             """``rs_stream`` knob: NT-store one destination's rank-tile(s) from
@@ -670,9 +630,7 @@ def make_quick_allreduce_mesh_kernel(
                         quad_id, fx.Int32(0)
                     )
                     if quad_id < fx.Int32(width):
-                        vec_idx = fx.get_scalar(
-                            fx.crd2idx((sector, lane_in_quad), nt_own_layout)
-                        )
+                        vec_idx = sector * fx.Int32(16) + lane_in_quad * fx.Int32(4)
                         pack_row = j
                         wire_idx = vec_idx
                         if const_expr(rank_atoms != 1):
@@ -838,7 +796,7 @@ def make_quick_allreduce_mesh_kernel(
                         if const_expr(accs[k] is None):
                             accs[k] = own[k]
                         else:
-                            accs[k] = _add_f16(own[k], accs[k])
+                            accs[k] = add_f16(own[k], accs[k])
                     else:
                         if const_expr(polled is None):
                             words, scale = _recv_quantized(
@@ -1067,17 +1025,8 @@ def make_quick_allreduce_mesh_kernel(
                 for _unused_i in range(fx.Int32(0), n_stagger, fx.Int32(1)):
                     rocdl.s_sleep(1)
 
-        def _lamport_tile_st1(tile, atoms, pre, color, next_tile=None, first=False):
-            """One ST=1 Lamport tile: both rounds. Returns the next colour, and
-            the atoms of *next_tile* if one is given.
-
-            ``prefetch`` knob: the next tile's input loads are issued after
-            this tile's reduce-scatter fanout and before its poll, so they
-            ride the poll's wait. They read the input, which nothing in the
-            collective writes, and ``_payload_io`` bounds every load by the
-            live payload, so a *next_tile* past the last one reads zeros that
-            the loop never uses. The next tile's ``pre`` is not taken: only the
-            plain epilogue, whose ``prefetch`` is ``None``, can build this.
+        def _lamport_tile_st1(tile, atoms, pre, color, first=False):
+            """One ST=1 Lamport tile: both rounds. Returns the next colour.
 
             *first* (trace-time) says that this is the first pack of the
             workgroup in this launch: no wave has an LDS read of the staging
@@ -1098,9 +1047,6 @@ def make_quick_allreduce_mesh_kernel(
                 _stagger()
                 _lamport_fanout(color, fx.Int32(0), rs_row0, keep_prio=True)
             _rearm_round(color)
-            nxt = None
-            if const_expr(next_tile is not None):
-                nxt = _load_tile_atoms(next_tile)
             polled = _lamport_recv(color, fx.Int32(0))
             if const_expr(own_rs is None):
                 own_rs = _own_atoms(atoms)
@@ -1114,7 +1060,7 @@ def make_quick_allreduce_mesh_kernel(
             polled = _lamport_recv(ag_buf, fx.Int32(0))
             gathered = _recv_all_gather(fx.Int32(0), own_ag, polled)
             _finish_tile(tile, gathered, pre)
-            return _next_buf(ag_buf), nxt
+            return _next_buf(ag_buf)
 
         if const_expr(one_tile):
             # Straight-line: the host launches one workgroup per tile
@@ -1129,28 +1075,13 @@ def make_quick_allreduce_mesh_kernel(
                 atoms0 = raw_atoms
             else:
                 atoms0 = [_scale_atom(_decode_bf16(raw)) for raw in raw_atoms]
-            color, _unused = _lamport_tile_st1(bid, atoms0, None, color, first=True)
-        elif const_expr(lamport and super_tile == 1 and knobs.prefetch):
-            # Loop-carried: our colour and the atoms of the tile in flight.
-            state0 = [color, *_load_tile_atoms(bid)]
-            for i, state in range(fx.Int32(0), n_block_tiles, fx.Int32(1), init=state0):
-                # ``init=`` loops index with ``index``, not ``i32``.
-                tile = bid + fx.Int32(i) * n_blocks
-                next_color, nxt = _lamport_tile_st1(
-                    tile,
-                    list(state[1:]),
-                    None,
-                    state[0],
-                    next_tile=tile + n_blocks,
-                )
-                results = yield [next_color, *nxt]
-            color = results[0]
+            color = _lamport_tile_st1(bid, atoms0, None, color, first=True)
         elif const_expr(lamport and super_tile == 1):
             for i in range(fx.Int32(0), n_block_tiles, fx.Int32(1)):
                 tile = bid + i * n_blocks
                 atoms = _load_tile_atoms(tile)
                 pre = _prefetch(tile)
-                color, _unused = _lamport_tile_st1(tile, atoms, pre, color)
+                color = _lamport_tile_st1(tile, atoms, pre, color)
         elif const_expr(lamport):
             st_i = fx.Int32(super_tile)
             for i in range(fx.Int32(0), n_block_tiles, st_i):

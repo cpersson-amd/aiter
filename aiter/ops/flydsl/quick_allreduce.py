@@ -80,7 +80,6 @@ from .allreduce_policy import (
 )
 from .comm_collectives_host_shared import (
     _cuda_index,
-    _launch_artifacts,
     _StEngine,
     _validate_ipc_process_group,
     check_build_outside_capture,
@@ -91,9 +90,10 @@ from .comm_collectives_host_shared import (
     check_world_size,
     clamp_grid_cap,
     grid_is_resident,
+    inbox_bytes_of,
     kernel_symbol,
+    load_launcher,
     payload_probes,
-    preload_launcher,
     probe_peer_topology,
     require_arch,
     resident_waves_per_eu,
@@ -353,15 +353,15 @@ def _resolve_codecs(algo, world_size, rs_codec, ag_codec):
 
 def _as_hier_rung(rung: TwoShotRung, local_rs, local_ag) -> HierRung:
     """*rung* as a ``HierRung``. A plain ``TwoShotRung`` runs the mesh on both
-    local laps at the default codecs, on its own handshake; *local_rs* and
-    *local_ag*, when not None, replace the rung's schedules."""
+    local laps at the default codecs, on the Lamport handshake, the only one
+    the hierarchical kernel has; *local_rs* and *local_ag*, when not None,
+    replace the rung's schedules."""
     if not isinstance(rung, HierRung):
         rung = HierRung(
             min_bytes=rung.min_bytes,
             super_tile=rung.super_tile,
             grid_cap=rung.grid_cap,
             block=rung.block,
-            handshake=rung.handshake,
             knobs=rung.knobs,
         )
     return dataclasses.replace(
@@ -442,7 +442,7 @@ class FlyQuickAllReduce:
       the ladder (``HierRung``) picks the mesh or the ring for each local
       lap, and its codecs; ``local_rs`` and ``local_ag`` pin one schedule,
       and ``rs_codec``, ``x_codec`` and ``ag_codec`` one codec, on every
-      rung. The rungs' ``handshake`` runs all three laps.
+      rung. It runs the Lamport handshake only.
 
     ``rs_codec`` and ``ag_codec`` are the wire formats of the ring's two laps.
     The reduce-scatter lap requantizes ``N-1`` times and it defaults to ``"int6"``
@@ -474,6 +474,12 @@ class FlyQuickAllReduce:
     the packet words themselves against a sentinel (see
     ``allreduce_policy.HANDSHAKES``). ``None`` (default) takes the ladder's
     (``TwoShotRung.handshake``); a value replaces it on every rung.
+
+    ``payload_range=(lo, hi)`` is the payload bytes (inclusive) the caller
+    routes to this object, a dispatcher's policy window. Only the engines
+    those payloads select are built, so a rung outside the window holds no
+    inbox, and ``allreduce`` refuses a payload outside it. ``None`` (default)
+    builds every rung of the ladder and its ST=1 fallback.
     """
 
     def __init__(
@@ -495,6 +501,7 @@ class FlyQuickAllReduce:
         groups=None,
         local_rs: str | None = None,
         local_ag: str | None = None,
+        payload_range: tuple[int, int] | None = None,
     ):
         check_world_size(world_size)
         if handshake is not None and handshake not in HANDSHAKES:
@@ -569,6 +576,11 @@ class FlyQuickAllReduce:
                     f"every rung of a ladder must name one handshake, got {named}"
                 )
             (handshake,) = named
+        if algo.hierarchical and handshake != "lamport":
+            raise ValueError(
+                f"algorithm={algorithm!r} runs the Lamport handshake only, got "
+                f"handshake={handshake!r}"
+            )
         ladder = tuple(_pin_handshake(r, handshake) for r in ladder)
         if not algo.has_knobs:
             for r in ladder:
@@ -631,6 +643,9 @@ class FlyQuickAllReduce:
         # one -- under 128 either way. Seeding it with the 1216 default instead
         # built a 194 MiB inbox to launch at most 32 blocks into, and did it on
         # every object ever constructed.
+        #
+        # With a ``payload_range`` only the engines its payloads select are
+        # built (``_routed_keys``).
         caps = {}
         rungs = {}
         for r in ladder:
@@ -640,6 +655,16 @@ class FlyQuickAllReduce:
             caps.setdefault(
                 (1, *tail), min(c for key, c in caps.items() if key[1:] == tail)
             )
+        self._payload_range = None
+        if payload_range is not None:
+            lo, hi = (int(v) for v in payload_range)
+            self._payload_range = (lo, hi)
+            routed = self._routed_keys(ladder, lo, hi)
+            caps = {key: cap for key, cap in caps.items() if key in routed}
+            if not caps:
+                raise ValueError(
+                    f"payload_range {lo}..{hi} B holds no valid payload size"
+                )
         self._ladder = ladder
         self._by_cfg = {}
         try:
@@ -679,7 +704,6 @@ class FlyQuickAllReduce:
                         cu_count=cu_count,
                         block=b,
                         handshake=handshake,
-                        knobs=kn,
                         **({"codec": rs_codec} if algo.single_codec else {}),
                     )
                     if algo.hierarchical:
@@ -738,15 +762,16 @@ class FlyQuickAllReduce:
             self.close()
             raise
 
-        # The first rung's shape, reported as this object's own; on a
+        # The first built rung's shape, reported as this object's own; on a
         # hierarchical engine its codecs and local schedules too.
-        self.super_tile, self.block = ladder[0].super_tile, ladder[0].block
-        primary = self._by_cfg[ladder[0].engine_key]
+        first = next(r for r in ladder if r.engine_key in self._by_cfg)
+        self.super_tile, self.block = first.super_tile, first.block
+        primary = self._by_cfg[first.engine_key]
         if algo.hierarchical:
             self.rs_codec = primary.spec["rs_codec"]
             self.x_codec = primary.spec["x_codec"]
             self.ag_codec = primary.spec["ag_codec"]
-            self.local_rs, self.local_ag = ladder[0].local_rs, ladder[0].local_ag
+            self.local_rs, self.local_ag = first.local_rs, first.local_ag
         self.buf_bytes = primary.buf_bytes
         self.lds_bytes = primary.lds_bytes
         self.tile_bytes = primary.tile_bytes
@@ -756,16 +781,30 @@ class FlyQuickAllReduce:
 
     @property
     def inbox_bytes(self) -> int:
-        """IPC inbox bytes this object holds on *this* rank, across every rung.
+        """IPC inbox bytes this object holds on this rank."""
+        return inbox_bytes_of(self._by_cfg.values())
 
-        ``buf_bytes`` is the primary engine's alone, which understates a
-        ladder-driven object by however many rungs it built. The total is what
-        actually has to fit: the wire buffer is
-        ``2(N-1) * grid * (ST * rank_atoms * tile + 64)``, so a high rung is
-        large on its own and a sweep holding several tuning variants live at
-        once is the realistic way to exhaust a device.
+    def _routed_keys(self, ladder, lo: int, hi: int) -> set:
+        """The engine keys ``_pick_cfg`` can return for a payload of
+        ``lo..hi`` bytes (inclusive), before any engine is built.
+
+        A rung's ST=1 fallback counts only if some payload in the range has
+        too few tiles for the rung's super-tile. Without publish batching
+        ``_pick_cfg`` compares the tiles with the engine's grid, which is
+        not agreed on yet; the rung's ``grid_cap`` bounds it from above, so
+        the fallback is kept wherever it could be taken.
         """
-        return sum(eng.buf_bytes for eng in self._by_cfg.values())
+        keys = set()
+        for nbytes in payload_probes([r.min_bytes for r in ladder], lo, hi):
+            rung = select_rung(ladder, nbytes)
+            keys.add(rung.engine_key)
+            if rung.super_tile == 1:
+                continue
+            enough = rung.super_tile if self._batch_publishes else rung.grid_cap + 1
+            atoms = rung.knobs.atoms if self._algo.has_knobs else ATOMS
+            if self._num_tiles(nbytes, rung.block, atoms) < enough:
+                keys.add((1, *rung.engine_key[1:]))
+        return keys
 
     def _ladder_cfg(self, live_bytes: int) -> tuple:
         """The engine key the ladder assigns to *live_bytes*
@@ -789,16 +828,23 @@ class FlyQuickAllReduce:
         engine's grid of tiles: that build has no tile loop, so a workgroup
         runs exactly one tile and a payload with more would lose the rest.
         The rung's payloads end where the next rung starts, so the last rung
-        of a ladder cannot be a ``one_tile`` one."""
+        of a ladder cannot be a ``one_tile`` one. With a ``payload_range``,
+        only the payloads inside it count, and rungs it does not reach are
+        not built."""
         for i, rung in enumerate(self._ladder):
             if not getattr(rung.knobs, "one_tile", 0):
+                continue
+            eng = self._by_cfg.get((1, *rung.engine_key[1:]))
+            if eng is None:
                 continue
             last = (
                 self._ladder[i + 1].min_bytes - PAYLOAD_ALIGN_BYTES
                 if i + 1 < len(self._ladder)
                 else MAX_PAYLOAD_BYTES
             )
-            grid = self._by_cfg[(1, *rung.engine_key[1:])].grid
+            if self._payload_range is not None:
+                last = min(last, self._payload_range[1])
+            grid = eng.grid
             tiles = self._num_tiles(last, rung.block, rung.knobs.atoms)
             if tiles > grid:
                 raise ValueError(
@@ -933,26 +979,24 @@ class FlyQuickAllReduce:
         """
         if eng.compile_hints is not None:
             return eng.compile_hints
-        preload_launcher(eng.launch, *args)
-        plain = _launch_artifacts(eng.launch)
+        compiled = load_launcher(eng.launch, *args)
         hints = {}
-        if not grid_is_resident(plain, grid=eng.grid, cu_count=self._cu_count):
+        if not grid_is_resident(compiled, grid=eng.grid, cu_count=self._cu_count):
             hints = {
                 "waves_per_eu": resident_waves_per_eu(
                     grid=eng.grid, block=eng.block, cu_count=self._cu_count
                 )
             }
+            # The handle is the binary this compile resolved to, so the check
+            # holds even when the hinted compile is served from a cache.
             with CompilationContext.compile_hints(hints):
-                preload_launcher(eng.launch, *args)
-            seen = {id(a) for a in plain}
+                compiled = load_launcher(eng.launch, *args)
             check_resident_grid(
                 eng.launch,
+                compiled,
                 grid=eng.grid,
                 cu_count=self._cu_count,
                 owner="FlyQuickAllReduce",
-                artifacts=[
-                    a for a in _launch_artifacts(eng.launch) if id(a) not in seen
-                ],
             )
             logger.info(
                 "FlyQuickAllReduce: %s does not fit %d persistent workgroups on "
@@ -968,6 +1012,9 @@ class FlyQuickAllReduce:
     def cfgs_for(self, lo: int, hi: int) -> list[tuple]:
         """``_by_cfg`` keys a payload of ``lo..hi`` bytes (inclusive) can
         select, in build order."""
+        if self._payload_range is not None:
+            lo = max(lo, self._payload_range[0])
+            hi = min(hi, self._payload_range[1])
         floors = [rung.min_bytes for rung in self._ladder]
         picked = {self._pick_cfg(n)[0] for n in payload_probes(floors, lo, hi)}
         return [key for key in self._by_cfg if key in picked]
@@ -1065,6 +1112,14 @@ class FlyQuickAllReduce:
                 "the bottleneck, and charges ~36 dB of SQNR for them. Route "
                 "small messages to an exact all-reduce, or pass min_bytes=0 "
                 "to override."
+            )
+        if self._payload_range is not None and not (
+            self._payload_range[0] <= live_bytes <= self._payload_range[1]
+        ):
+            raise ValueError(
+                f"FlyQuickAllReduce.allreduce got a {live_bytes} B payload, "
+                f"outside the payload_range {self._payload_range} its engines "
+                "were built for"
             )
         cfg, _num_tiles = self._pick_cfg(live_bytes)
         self._launch_eng(
@@ -1692,10 +1747,10 @@ class FlyQuickAllReduceRMSNorm:
 
     @property
     def inbox_bytes(self) -> int:
-        """IPC inbox bytes this object holds on this rank, across every engine."""
+        """IPC inbox bytes this object holds on this rank."""
         if self._registered_engine is not None:
-            return self._registered_engine.buf_bytes
-        return sum(eng.buf_bytes for eng, _ in self._by_cfg.values())
+            return inbox_bytes_of([self._registered_engine])
+        return inbox_bytes_of(self._by_cfg.values())
 
     @property
     def hiddens(self) -> tuple[int, ...]:
@@ -1863,9 +1918,9 @@ class FlyQuickAllReduceRMSNorm:
         """
         if eng.compile_hints is not None:
             return
-        preload_launcher(eng.launch, *args)
         check_resident_grid(
             eng.launch,
+            load_launcher(eng.launch, *args),
             grid=eng.grid,
             cu_count=self._cu_count,
             owner="FlyQuickAllReduceRMSNorm",

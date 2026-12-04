@@ -170,14 +170,13 @@ re-arm right after the poll. The fused builds take the same handshake
 ladder file); their epilogue hooks are unchanged. gfx950 runs Lamport on
 xGMI and PCIe, plain and fused; gfx942 runs flag.
 
-The hierarchical kernel takes either handshake on all three laps, from its
-rungs as the mesh and the ring do (`HierRung` is a `TwoShotRung`; it takes no
-`MeshKnobs`). Its Lamport build re-arms whole slots one super-tile group late,
+The hierarchical kernel runs the Lamport handshake only, on all three laps
+(`HierRung` is a `TwoShotRung` whose `handshake` must be `"lamport"`; it takes
+no `MeshKnobs`). It re-arms whole slots one super-tile group late,
 not each dword right after the poll: on a fine-grained inbox a push can reach
 the reader by eviction before the writer's release, and a sentinel put back at
 once could be overwritten by the same stale line. It keeps two local buffers
-and three exchange buffers (see `quick_allreduce_hier.py`). `HIER_ST_LADDER`
-runs Lamport, like the PCIe mesh ladders.
+and three exchange buffers (see `quick_allreduce_hier.py`).
 
 ### Accuracy limits
 
@@ -246,6 +245,33 @@ levels:
 2. Which configuration of that algorithm runs. Each algorithm has a tuning
    ladder for each arch, link type and world size: `ONESHOT_LADDER`,
    `MESH_ST_LADDER`, `RING_ST_LADDER` and `HIER_ST_LADDER`.
+
+### Inbox memory of the plain all-reduce
+
+`QuickAllReduce` builds one engine for each ladder rung that a payload of the
+algorithm's policy window can select, plus that rung's ST=1 fallback where a
+payload of the window has fewer tiles than the rung's super-tile. A rung
+outside the window is not built (`FlyQuickAllReduce(payload_range=...)`).
+
+Each engine keeps its IPC inbox until the backend closes, so this memory is
+not available to the model or the KV cache. The backend logs the total at
+startup, and `inbox_bytes` reports it. On gfx950 with the shipped ladders, for
+each GPU:
+
+| Link | TP | Schedules | Inbox |
+|---|---|---|--:|
+| xGMI | 2 | mesh | 128 MiB |
+| xGMI | 4 | mesh | 223 MiB |
+| xGMI | 8 | mesh | 35 MiB |
+| PCIe | 2 | mesh | 29 MiB |
+| PCIe | 4 | mesh, ring | 164 MiB |
+| PCIe | 8, no split | mesh, ring | 168 MiB |
+| PCIe | 8, two socket groups | mesh, hier | 528 MiB |
+
+On the split PCIe TP8 host, `hier` holds 519 MiB of the total: 408 MiB for
+the ST=16 rung and 111 MiB for the ST=8 rung. An inbox grows with the
+super-tile and the grid of its rung, and these two rungs have the largest of
+both.
 
 ## Fused all-reduce + RMSNorm
 
