@@ -233,6 +233,43 @@ def test_ladders_are_well_formed(cell):
         assert r.block in SUPPORTED_BLOCKS, r
 
 
+@pytest.mark.parametrize("cell", CELLS)
+def test_one_tile_rungs_fit_every_mesh_codec(cell):
+    """A ``one_tile`` rung's payloads fit the grid the plain engine gives it
+    on every mesh codec (``clamp_grid_cap``, then the LDS bound), at 256 CUs
+    (MI355X); otherwise ``_check_one_tile_rungs`` rejects the shipping ladder
+    for that codec. The wider codecs need more LDS, so INT4 alone is not
+    enough."""
+    from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
+    from aiter.ops.flydsl.kernels.comm.quick_allreduce_mesh import mesh_lds_bytes
+
+    link, ws, arch = cell
+    rungs = mesh_st_ladder(world_size=ws, link=link, arch=arch)
+    cu_count, lds_capacity = 256, get_lds_capacity_bytes(arch)
+    for i, r in enumerate(rungs):
+        if not r.knobs.one_tile:
+            continue
+        assert i + 1 < len(rungs), r
+        last = rungs[i + 1].min_bytes - P.PAYLOAD_ALIGN_BYTES
+        tiles = -(-last // (r.block * r.knobs.atoms * 16))
+        for codec in P.MESH_CODECS:
+            grid = H.clamp_grid_cap(
+                r.grid_cap,
+                arch=arch,
+                world_size=ws,
+                super_tile=1,
+                cu_count=cu_count,
+                block=r.block,
+                handshake=r.handshake,
+                codec=codec,
+            )
+            wg_lds = mesh_lds_bytes(
+                r.block, ws, codec, lds_bufs=r.knobs.lds_bufs, atoms=r.knobs.atoms
+            )
+            grid = min(grid, max(1, lds_capacity // wg_lds) * cu_count)
+            assert tiles <= grid, (codec, r)
+
+
 def test_ladder_lookup_rejects_unknown_keys():
     """No fallback rungs: an unknown platform raises."""
     for ladder in (oneshot_ladder, mesh_st_ladder, ring_st_ladder):

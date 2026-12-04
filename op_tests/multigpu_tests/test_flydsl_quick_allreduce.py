@@ -526,6 +526,7 @@ LL_KNOB_COVERAGE = (
     "atoms=4;one_tile=1",
     "atoms=4;one_tile=1;stagger=8",
     "atoms=4;one_tile=1;rs_stream=1",
+    "stripe=full;fanout=peer;lds_bufs=2;one_tile=1;rs_stream=1",
     "stripe=full;fanout=peer;lds_bufs=2;atoms=4;one_tile=1;stagger=24;rs_stream=1",
 )
 LL_HIDDEN = 5120
@@ -1082,6 +1083,11 @@ def _test_ladder(
     bounding every rung. *handshake* and *tuning* (``MeshKnobs``, or its
     string form) override every rung, as the engine's own ``handshake`` does. A schedule with no production ladder on this host
     (the ring on xGMI) gets one rung, if every knob is pinned.
+
+    Under a pinned geometry and no *tuning*, a rung keeps its knobs except
+    those tied to its own geometry: ``atoms`` sets the tile with the block,
+    and ``one_tile`` (with ``stagger`` and ``rs_stream``, which need it) needs
+    ST=1 and a grid that holds every tile of the rung.
     """
     link = fly_policy.detect_link()
     pinned = None not in (super_tile, grid_cap, block)
@@ -1098,6 +1104,17 @@ def _test_ladder(
         )
     else:
         ladder = _ladder(algorithm, world_size, link)
+    geometry_pinned = (super_tile, grid_cap, block) != (None, None, None)
+
+    def knobs_of(r):
+        if tuning is not None:
+            return MeshKnobs.parse(tuning)
+        if geometry_pinned and isinstance(r.knobs, MeshKnobs):
+            return dataclasses.replace(
+                r.knobs, atoms=MeshKnobs().atoms, one_tile=0, stagger=0, rs_stream=0
+            )
+        return r.knobs
+
     return tuple(
         dataclasses.replace(
             r,
@@ -1105,7 +1122,7 @@ def _test_ladder(
             grid_cap=r.grid_cap if grid_cap is None else min(r.grid_cap, grid_cap),
             block=r.block if block is None else int(block),
             handshake=r.handshake if handshake is None else handshake,
-            knobs=r.knobs if tuning is None else MeshKnobs.parse(tuning),
+            knobs=knobs_of(r),
         )
         for r in ladder
     )
